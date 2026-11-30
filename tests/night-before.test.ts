@@ -644,4 +644,47 @@ describe("1.7.1: sentences, chunks, retry", () => {
     // A paragraph counts by its sentences.
     expect(aiCanHoldAll(Array.from({ length: 41 }, (_, i) => `Thing ${i + 1}.`).join(" "))).toBe(false);
   });
+  it("no typed words are lost to the sentence split, whatever the text looks like", () => {
+    const texts = [
+      "Email bob@x.com. Then call Ann",
+      "Read example.com/page. Then rest",
+      "Wait... Then go",
+      "Pay 3.50 now. Ok",
+      "Dr. Lee at 2 p.m. Fri. Bring forms",
+    ];
+    const words = (value: string) => value.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    for (const text of texts) {
+      expect(words(sentencesOf(text).join(" "))).toBe(words(text));
+      expect(words(nightLines(text).join(" "))).toBe(words(text));
+    }
+    expect(sentencesOf("Pay 3.50 now. Ok")).toEqual(["Pay 3.50 now.", "Ok"]);
+    expect(sentencesOf("Email bob@x.com. Then call Ann")).toEqual(["Email bob@x.com.", "Then call Ann"]);
+  });
+
+  it("when every request fails, nothing is lost: the whole dump is the split's and the cause is kept", async () => {
+    const dump = Array.from({ length: 12 }, (_, i) => `Thing ${i + 1}.`).join(" ");
+    const request = vi.fn(async () => {
+      throw new MomentumAiError("unavailable", "bad", 502);
+    });
+    const sorted = await sortNight({ dump, goalTitle: null, useAi: true }, request, instant);
+    expect(sorted.source).toBe("local");
+    expect(sorted.missed).toBe("unavailable_502");
+    expect(sorted.items).toEqual(Array.from({ length: 12 }, (_, i) => `Thing ${i + 1}`));
+  });
+
+  it("a retry needs at least 4 seconds left: exactly 4 s retries, 3.999 s doesn't", async () => {
+    for (const [spent, calls] of [
+      [25_600, 2], // 30_000 - 25_600 - 400 pause = 4_000 left
+      [25_601, 1],
+    ] as const) {
+      let now = 0;
+      const clock = { now: () => now, sleep: async (ms: number) => void (now += ms) };
+      const request = vi.fn(async () => {
+        if (request.mock.calls.length === 1) now += spent;
+        throw new MomentumAiError("busy", "busy", 503);
+      });
+      await sortNight({ dump: "Call the dentist", goalTitle: null, useAi: true }, request, clock);
+      expect(request).toHaveBeenCalledTimes(calls);
+    }
+  });
 });

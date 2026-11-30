@@ -12,6 +12,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
 
 import { NightBeforeSheet } from "@/components/daily-tasks/night-before-sheet";
 import { NightMorningCard } from "@/components/daily-tasks/night-morning-card";
+import { sanitizeProps, track } from "@/lib/daily-tasks/analytics";
 import { requestBrainDump } from "@/lib/daily-tasks/ai-helpers";
 import { MomentumAiError } from "@/lib/daily-tasks/ai-status";
 import { getMomentumAiProxyUrl } from "@/lib/daily-tasks/momentum-ai";
@@ -53,6 +54,10 @@ jest.mock("@/lib/daily-tasks/plus-context", () => ({
 jest.mock("@/lib/daily-tasks/momentum-ai", () => ({
   ...jest.requireActual("@/lib/daily-tasks/momentum-ai"),
   getMomentumAiProxyUrl: jest.fn(() => null),
+}));
+jest.mock("@/lib/daily-tasks/analytics", () => ({
+  ...jest.requireActual("@/lib/daily-tasks/analytics"),
+  track: jest.fn(),
 }));
 jest.mock("@/lib/daily-tasks/ai-helpers", () => ({
   ...jest.requireActual("@/lib/daily-tasks/ai-helpers"),
@@ -386,6 +391,10 @@ describe("the sheet", () => {
       expect(held()?.source).toBe("ai");
       // Partly sorted by the AI: the free sort counts.
       expect(await freeAiDumpsLeft()).toBe(FREE_AI_DUMPS - 1);
+      // The cause is tracked and survives the analytics allowlist.
+      const sorted = (track as jest.Mock).mock.calls.filter(([, props]) => props?.action === "sorted").at(-1)![1];
+      expect(sorted.reason).toBe("busy_503");
+      expect(sanitizeProps(sorted).reason).toBe("busy_503");
     } finally {
       (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
       (requestBrainDump as jest.Mock).mockReset();
