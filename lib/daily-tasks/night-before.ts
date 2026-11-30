@@ -129,7 +129,7 @@ export const NIGHT_COPY = {
   nudgeBlocked: "Notifications are off for Three Today. Turn them on in iOS Settings to get the reminder.",
   seePlus: "See Plus",
   aiMissed: "Couldn't reach smart sorting, so this is a simple split. Your words are all here.",
-  aiPartial: "Couldn't tidy all of it, so the last few lines are in your own words. Your words are all saved.",
+  aiPartial: "Couldn't tidy all of it, so the last few lines are in your own words. Everything you wrote is saved.",
   sortingSlow: "Still working. Your words are saved.",
   simpleInstead: "Use a simple split instead",
   simpleSplit: "Here's a simple split. Your words are all here.",
@@ -394,7 +394,7 @@ const RUN_ON_BREAKS: ((part: string) => string[])[] = [
   (part) => part.split(/\s+(?:and then|and also|then|also|plus)\s+/i),
   (part) => part.split(/\s+and\s+/i),
 ];
-/** A plain "and" splits only between things of three words or more ("salt and pepper" stays). */
+/** A plain "and" splits only between things of two words or more ("salt and pepper" stays). */
 const wordsIn = (text: string) => text.trim().split(/\s+/).length;
 
 /** A part longer than a row, split where it can be, else wrapped at words: never cut off. */
@@ -403,7 +403,7 @@ function fitRow(part: string): string[] {
   for (const [index, brk] of RUN_ON_BREAKS.entries()) {
     const pieces = brk(part).filter((piece) => piece.trim());
     if (pieces.length < 2) continue;
-    if (index === RUN_ON_BREAKS.length - 1 && pieces.some((piece) => wordsIn(piece) < 3)) continue;
+    if (index === RUN_ON_BREAKS.length - 1 && pieces.some((piece) => wordsIn(piece) < 2)) continue;
     return pieces.flatMap(fitRow);
   }
   const rows: string[] = [];

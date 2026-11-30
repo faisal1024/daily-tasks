@@ -396,7 +396,7 @@ describe("the sheet", () => {
       await makeList(dump);
       // Partly sorted: only the partial line (no free-sort count or Plus link under a failure).
       expect(
-        screen.getByText("Couldn't tidy all of it, so the last few lines are in your own words. Your words are all saved."),
+        screen.getByText("Couldn't tidy all of it, so the last few lines are in your own words. Everything you wrote is saved."),
       ).toBeTruthy();
       expect(screen.queryByTestId("night-before-see-plus")).toBeNull();
       expect(held()?.items.map((item) => item.text)).toEqual([

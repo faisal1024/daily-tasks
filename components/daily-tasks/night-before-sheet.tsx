@@ -133,7 +133,7 @@ export function NightBeforeSheet({
   const pending = useRef<{ dump: string; freeLeft: number | null } | null>(null);
   // The last sort was a free AI sort that came back partial (the free sorts left then):
   // "Try again" finishes it without a second free sort.
-  const partialFree = useRef<number | null>(null);
+  const partialFree = useRef<{ dump: string; left: number | null } | null>(null);
   const record = nightBeforeOf(state);
   const day = target ? dayWord(target, today) : "tomorrow";
   const items = held?.items ?? [];
@@ -245,7 +245,7 @@ export function NightBeforeSheet({
     // Try again on a list the AI already sorted (part of it): a retry that does no better leaves it as it was.
     const keepHeld = again && current?.source === "ai" && current.sortedText === dump;
     // ...and a free user's partial sort is finished on the free sort it already took.
-    const reuseFree = again && !hasPlus && partialFree.current !== null;
+    const reuseFree = again && !hasPlus && partialFree.current?.dump === dump;
     sorting.current = true;
     const mine = ++run.current;
     setNotice(null);
@@ -270,7 +270,7 @@ export function NightBeforeSheet({
       }
       pending.current = { dump, freeLeft };
       // The free sorts left to show: the partial sort's when this finishes it.
-      const shownLeft = reuseFree ? partialFree.current : freeLeft;
+      const shownLeft = reuseFree ? (partialFree.current?.left ?? null) : freeLeft;
       const useAi = aiReachable && (hasPlus || reuseFree || freeLeft !== null);
       // Why the AI wasn't asked at all (1.7.1), so analytics can tell that from a failure.
       const notAsked = useAi ? undefined : !proxy ? "no_proxy" : !fits ? "too_long" : "free_limit";
@@ -322,7 +322,7 @@ export function NightBeforeSheet({
         announcePolitely(NIGHT_COPY.retryMissed);
         return;
       }
-      partialFree.current = kind === "free_ai" && sorted.missed ? shownLeft : null;
+      partialFree.current = kind === "free_ai" && sorted.missed ? { dump, left: shownLeft } : null;
       let made: NightList["items"] = [];
       write((list) => {
         const next = withSortedItems({ ...list, text: dump }, sorted, dump, () => makeId());
