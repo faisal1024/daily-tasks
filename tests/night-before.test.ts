@@ -20,7 +20,11 @@ import {
   MAX_NIGHT_ITEMS,
   morningList,
   morningOrder,
+  NIGHT_AI_CHUNK_ROWS,
   NIGHT_AI_MAX_ROWS,
+  NIGHT_SORT_TIMEOUT_MS,
+  nightChunks,
+  nightLines,
   NIGHT_BEFORE_KIND,
   nightBeforeReminder,
   nightDoneLine,
@@ -32,6 +36,7 @@ import {
   normalizeNightList,
   normalizeNightLists,
   saveNightItem,
+  sentencesOf,
   showsNightCard,
   sortedSpoken,
   sortNight,
@@ -328,9 +333,11 @@ describe("sortNight", () => {
       source: "ai" as const,
       dates: { "buy milk": { kind: "on" as const, date: FRI } },
     }));
+    // A fixed clock: the request gets the whole deadline (no millisecond passes between).
     const ai = await sortNight(
       { dump: "dentist, milk", goalTitle: null, useAi: true, forDay: "Friday", today: THU, timeoutMs: 12_000 },
       request,
+      { now: () => 0, sleep: async () => {} },
     );
     expect(ai).toEqual({ items: ["Call the dentist", "Buy milk"], source: "ai", dates: { "buy milk": { kind: "on", date: FRI } } });
     expect(request).toHaveBeenCalledWith(
@@ -353,9 +360,11 @@ describe("sortNight", () => {
     const request = vi.fn(async () => {
       throw new MomentumAiError("network", "offline");
     });
-    expect(await sortNight({ dump: "Call the dentist", goalTitle: null, useAi: true }, request)).toEqual({
+    const instant = { now: () => 0, sleep: async () => {} };
+    expect(await sortNight({ dump: "Call the dentist", goalTitle: null, useAi: true }, request, instant)).toEqual({
       items: ["Call the dentist"],
       source: "local",
+      missed: "network",
     });
     expect(await sortNight({ dump: "   ", goalTitle: null, useAi: true }, request)).toEqual({ items: [], source: "local" });
   });
@@ -493,5 +502,251 @@ describe("loading saves", () => {
     expect(normalizeState({ ...saved, nightLists: [{ forDay: 3 }] })!.nightLists).toEqual([]);
     const { nightLists: _lists, ...beta } = saved;
     expect(normalizeState({ ...beta, nightList: list(["Old"]) })!.nightLists).toEqual([list(["Old"])]);
+  });
+});
+
+// 1.7.1: a dictated paragraph came back as one row cut at 64 characters when
+// the AI failed, a long dump lost what didn't fit in one AI answer, and the
+// AI got 12 seconds and one try.
+describe("1.7.1: sentences, chunks, retry", () => {
+  const instant = { now: () => 0, sleep: async () => {} };
+  const ai = (picks: string[], parked: string[] = []) => ({ picks, parked, source: "ai" as const });
+
+  it("splits a paragraph into its sentences, but not after an abbreviation, a single letter or before lowercase", () => {
+    expect(sentencesOf("Call the dentist. Buy milk! Is the car ok? Done")).toEqual([
+      "Call the dentist.",
+      "Buy milk!",
+      "Is the car ok?",
+      "Done",
+    ]);
+    expect(sentencesOf("See Dr. Lee at 2 p.m. Then gym")).toEqual(["See Dr. Lee at 2 p.m. Then gym"]);
+    expect(sentencesOf("Buy approx. ten eggs. Pay 3.50 for parking")).toEqual(["Buy approx. ten eggs.", "Pay 3.50 for parking"]);
+    expect(sentencesOf("Email J. Smith. Call mom")).toEqual(["Email J. Smith.", "Call mom"]);
+    expect(sentencesOf('He said "go." Then left')).toEqual(['He said "go."', "Then left"]);
+    expect(nightLines("One. Two\n\n• Three; ...")).toEqual(["One.", "Two", "Three"]);
+  });
+
+  it("the simple split never cuts a row off, and drops spoken filler", () => {
+    const runOn =
+      "call the dentist buy milk finish the slides and email sarah about the budget and then go to the gym after work if I have time";
+    const rows = nightSplit(runOn);
+    expect(rows.length).toBeGreaterThan(1);
+    expect(rows.every((row) => !row.endsWith("…") && Array.from(row).length <= 64)).toBe(true);
+    // Every word is still there.
+    const words = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().split(" ");
+    expect(new Set(words(rows.join(" ")))).toEqual(new Set(words(runOn).filter((w) => !["and", "then"].includes(w))));
+    expect(nightSplit("buy milk. call mom. email the boss about the report. pick up dry cleaning today please")).toEqual([
+      "Buy milk",
+      "Call mom",
+      "Email the boss about the report",
+      "Pick up dry cleaning today please",
+    ]);
+    expect(
+      nightSplit("Um so I need to, like, call the dentist, and, uh, buy milk, and I should really finish the report"),
+    ).toEqual(["Call the dentist", "Buy milk", "Finish the report"]);
+    expect(nightSplit("Um, also buy milk.\nTomorrow morning call the vet.\nTomorrow is trash day")).toEqual([
+      "Buy milk",
+      "Tomorrow morning call the vet",
+      "Tomorrow is trash day",
+    ]);
+    expect(nightSplit("Call mom and um the vet")).toEqual(["Call mom and the vet"]);
+    // A long part isn't split at "Dr." or between short things joined by "and"; "Plus size" isn't filler.
+    expect(nightSplit("call the office about the bill. ask dr. lee about the blood test results")).toEqual([
+      "Call the office about the bill",
+      "Ask dr. lee about the blood test results",
+    ]);
+    expect(nightSplit("Buy salt and pepper and a new desk lamp for the office before the guests come over on Friday")[0]).toMatch(
+      /^Buy salt and pepper/,
+    );
+    expect(nightSplit("Plus size dress return\nCall mom")).toEqual(["Plus size dress return", "Call mom"]);
+    expect(nightSplit("Take Jo to the ER for the stitches check")).toEqual(["Take Jo to the ER for the stitches check"]);
+  });
+
+  it("the simple split turns a dictated paragraph into rows, not one cut-off row", () => {
+    const paragraph =
+      "Tomorrow I need to call the dentist about the crown. Finish the quarterly report before the 2pm meeting. Pick up the dry cleaning. I should really go to the gym.";
+    expect(nightSplit(paragraph)).toEqual([
+      "Call the dentist about the crown",
+      "Finish the quarterly report before the 2pm meeting",
+      "Pick up the dry cleaning",
+      "Go to the gym",
+    ]);
+    // "So tomorrow, …" comes off; "Tomorrow's meeting" stays.
+    expect(nightSplit("So tomorrow, call Sam\nTomorrow's meeting prep")).toEqual(["Call Sam", "Tomorrow's meeting prep"]);
+    // A sentence too long for one row is split at its commas instead of cut.
+    const long = "Groceries, we're out of milk, eggs, spinach, coffee and bread for the whole week. Call mom";
+    expect(nightSplit(long)).toEqual(["Groceries", "We're out of milk", "Eggs", "Spinach", "Coffee and bread for the whole week", "Call mom"]);
+    // One short line of commas still splits; a short sentence with a comma among others doesn't.
+    expect(nightSplit("dentist, milk, gym")).toEqual(["Dentist", "Milk", "Gym"]);
+    expect(nightSplit("Call Sam, then Jo. Buy milk")).toEqual(["Call Sam, then Jo", "Buy milk"]);
+  });
+
+  it("a short dump is sent as written, in one request, with the whole deadline", async () => {
+    const request = vi.fn(async () => ai(["Call the dentist"], ["Buy milk"]));
+    const dump = "Call the dentist. Buy milk";
+    const sorted = await sortNight({ dump, goalTitle: null, useAi: true }, request, instant);
+    expect(sorted).toEqual({ items: ["Call the dentist", "Buy milk"], source: "ai" });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({ text: dump, timeoutMs: NIGHT_SORT_TIMEOUT_MS }));
+    expect(NIGHT_SORT_TIMEOUT_MS).toBe(30_000);
+  });
+
+  it("a long dump goes in even parts, in parallel, in the dump's order, and every thing comes back", async () => {
+    const lines = Array.from({ length: 20 }, (_, i) => `Thing ${i + 1}`);
+    const dump = lines.join(". ") + ".";
+    // 20 lines: two even parts of 10, never 12 + a short tail of 8.
+    expect(nightChunks(dump).map((chunk) => chunk.split("\n").length)).toEqual([10, 10]);
+    expect(nightChunks(dump).every((chunk) => chunk.split("\n").length <= NIGHT_AI_CHUNK_ROWS)).toBe(true);
+    // Each answer gives back its own lines: its first as the pick.
+    const request = vi.fn(async ({ text }: { text: string }) => {
+      const mine = text.split("\n").map((line) => line.replace(/\.$/, ""));
+      return ai([mine[0]], mine.slice(1));
+    });
+    const sorted = await sortNight({ dump, goalTitle: null, useAi: true }, request, instant);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(sorted.source).toBe("ai");
+    expect(sorted.missed).toBeUndefined();
+    // Every thing, in the dump's order (each part's pick leads its part).
+    expect(sorted.items).toEqual(lines);
+    // Up to 12 lines go in one request, as written.
+    const twelve = Array.from({ length: 12 }, (_, i) => `Thing ${i + 1}.`).join(" ");
+    const one = vi.fn(async () => ai(["Thing 1"]));
+    await sortNight({ dump: twelve, goalTitle: null, useAi: true }, one, instant);
+    expect(one).toHaveBeenCalledWith(expect.objectContaining({ text: twelve }));
+  });
+
+  it("a part the AI couldn't sort comes last, as the split reads it; the rest stays sorted, and why is kept", async () => {
+    const dump = Array.from({ length: 20 }, (_, i) => `Thing ${i + 1}.`).join(" ");
+    const request = vi.fn(async ({ text }: { text: string }) => {
+      if (text.includes("Thing 1.")) throw new MomentumAiError("unavailable", "bad", 502);
+      return ai(["Thing 11"], ["Thing 12", "Thing 13", "Thing 14", "Thing 15", "Thing 16", "Thing 17", "Thing 18", "Thing 19", "Thing 20"]);
+    });
+    const sorted = await sortNight({ dump, goalTitle: null, useAi: true }, request, instant);
+    // A 502 (a bad answer) isn't retried: the same words would get the same answer.
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(sorted.source).toBe("ai");
+    expect(sorted.missed).toBe("unavailable_502");
+    expect(sorted.items).toHaveLength(20);
+    // The unsorted part (Things 1–10) is last: "the last few lines are in your own words".
+    expect(sorted.items.slice(0, 1)).toEqual(["Thing 11"]);
+    expect(sorted.items.slice(-10)).toEqual(Array.from({ length: 10 }, (_, i) => `Thing ${i + 1}`));
+  });
+
+  it("a blip is tried once more; a refusal, a used-up limit or the deadline isn't", async () => {
+    let calls = 0;
+    const flaky = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new TypeError("Network request failed");
+      return ai(["Call the dentist"]);
+    });
+    expect(await sortNight({ dump: "Call the dentist", goalTitle: null, useAi: true }, flaky, instant)).toEqual({
+      items: ["Call the dentist"],
+      source: "ai",
+    });
+    expect(flaky).toHaveBeenCalledTimes(2);
+    // A 5xx other than a bad answer is a blip too.
+    let fives = 0;
+    const flaky5xx = vi.fn(async () => {
+      fives += 1;
+      if (fives === 1) throw new MomentumAiError("unavailable", "down", 500);
+      return ai(["Call the dentist"]);
+    });
+    expect((await sortNight({ dump: "Call the dentist", goalTitle: null, useAi: true }, flaky5xx, instant)).source).toBe("ai");
+    expect(flaky5xx).toHaveBeenCalledTimes(2);
+    for (const [kind, status, reason] of [
+      ["timeout", null, "timeout"],
+      ["busy", 503, "busy_503"],
+      ["unavailable", 502, "unavailable_502"],
+      ["invalid_response", null, "invalid_response"],
+      ["needs_plus", 402, "needs_plus_402"],
+      ["rate_limited", 429, "rate_limited_429"],
+      ["unauthorized", 401, "unauthorized_401"],
+    ] as const) {
+      const refused = vi.fn(async () => {
+        throw new MomentumAiError(kind, "no", status);
+      });
+      const sorted = await sortNight({ dump: "Call the dentist", goalTitle: null, useAi: true }, refused, instant);
+      expect(refused).toHaveBeenCalledTimes(1);
+      expect(sorted).toEqual({ items: ["Call the dentist"], source: "local", missed: reason });
+    }
+  });
+
+  it("the retry gets what's left of the deadline, and none when too little is left", async () => {
+    let now = 0;
+    const clock = { now: () => now, sleep: async (ms: number) => void (now += ms) };
+    const timeouts: number[] = [];
+    const request = vi.fn(async ({ timeoutMs }: { timeoutMs?: number }) => {
+      timeouts.push(timeoutMs ?? -1);
+      now += 10_000;
+      throw new MomentumAiError("unavailable", "down", 500);
+    });
+    const sorted = await sortNight({ dump: "Call the dentist", goalTitle: null, useAi: true }, request, clock);
+    expect(timeouts).toEqual([30_000, 19_600]);
+    expect(sorted.missed).toBe("unavailable_500");
+    // Most of the deadline gone after the first try: no second.
+    now = 0;
+    timeouts.length = 0;
+    const slow = vi.fn(async () => {
+      now += 27_000;
+      throw new MomentumAiError("unavailable", "bad", 500);
+    });
+    await sortNight({ dump: "Call the dentist", goalTitle: null, useAi: true }, slow, clock);
+    expect(slow).toHaveBeenCalledTimes(1);
+  });
+
+  it("up to NIGHT_AI_MAX_ROWS lines go to the AI; more are split on the device", () => {
+    const lines = (n: number) => Array.from({ length: n }, (_, i) => `Thing ${i + 1}`).join("\n");
+    expect(NIGHT_AI_MAX_ROWS).toBe(36);
+    expect(aiCanHoldAll(lines(36))).toBe(true);
+    expect(aiCanHoldAll(lines(37))).toBe(false);
+    // A paragraph counts by its sentences; a numbered list by its items, not its markers.
+    expect(aiCanHoldAll(Array.from({ length: 37 }, (_, i) => `Thing ${i + 1}.`).join(" "))).toBe(false);
+    expect(nightLines("1. Buy milk\n2. Call mom\n3) Email boss")).toEqual(["Buy milk", "Call mom", "Email boss"]);
+    expect(aiCanHoldAll(Array.from({ length: 30 }, (_, i) => `${i + 1}. Thing ${i + 1}`).join("\n"))).toBe(true);
+  });
+  it("no typed words are lost to the sentence split, whatever the text looks like", () => {
+    const texts = [
+      "Email bob@x.com. Then call Ann",
+      "Read example.com/page. Then rest",
+      "Wait... Then go",
+      "I was thinking... maybe call mom",
+      "Mail the U.S. Tax form. Call Élodie. Buy eggs etc. Then rest",
+      "Pay 3.50 now. Ok",
+      "Dr. Lee at 2 p.m. Fri. Bring forms",
+    ];
+    const words = (value: string) => value.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    for (const text of texts) {
+      expect(words(sentencesOf(text).join(" "))).toBe(words(text));
+      expect(words(nightLines(text).join(" "))).toBe(words(text));
+    }
+    expect(sentencesOf("Pay 3.50 now. Ok")).toEqual(["Pay 3.50 now.", "Ok"]);
+    expect(sentencesOf("Email bob@x.com. Then call Ann")).toEqual(["Email bob@x.com.", "Then call Ann"]);
+  });
+
+  it("when every request fails, nothing is lost: the whole dump is the split's and the cause is kept", async () => {
+    const dump = Array.from({ length: 12 }, (_, i) => `Thing ${i + 1}.`).join(" ");
+    const request = vi.fn(async () => {
+      throw new MomentumAiError("unavailable", "bad", 502);
+    });
+    const sorted = await sortNight({ dump, goalTitle: null, useAi: true }, request, instant);
+    expect(sorted.source).toBe("local");
+    expect(sorted.missed).toBe("unavailable_502");
+    expect(sorted.items).toEqual(Array.from({ length: 12 }, (_, i) => `Thing ${i + 1}`));
+  });
+
+  it("a retry needs at least 4 seconds left: exactly 4 s retries, 3.999 s doesn't", async () => {
+    for (const [spent, calls] of [
+      [25_600, 2], // 30_000 - 25_600 - 400 pause = 4_000 left
+      [25_601, 1],
+    ] as const) {
+      let now = 0;
+      const clock = { now: () => now, sleep: async (ms: number) => void (now += ms) };
+      const request = vi.fn(async () => {
+        if (request.mock.calls.length === 1) now += spent;
+        throw new MomentumAiError("unavailable", "down", 503);
+      });
+      await sortNight({ dump: "Call the dentist", goalTitle: null, useAi: true }, request, clock);
+      expect(request).toHaveBeenCalledTimes(calls);
+    }
   });
 });

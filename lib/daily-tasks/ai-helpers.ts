@@ -57,7 +57,7 @@ function itemDates(lists: unknown[][], kept: string[], today: string): Record<st
 const LIST_MARKER = /^\s*(?:[-*•·]\s*|\d+[.)](?:\s+|$)|\[\s?[xX]?\s?\]\s*)/;
 
 /** Strip leading list markers, repeatedly for stacked ones like "- [ ] call mum". */
-function stripListMarkers(value: string): string {
+export function stripListMarkers(value: string): string {
   let text = value;
   for (let i = 0; i < 3 && LIST_MARKER.test(text); i++) text = text.replace(LIST_MARKER, "");
   return text;
@@ -209,7 +209,7 @@ const FILLER_PREFIX = new RegExp(
     [
       "(?:i|we)\\s+(?:really\\s+)?(?:need|have|ought|want)\\s+to",
       "(?:i|we)(?:['’]ve|\\s+have)\\s+got\\s+to",
-      "(?:i|we)\\s+(?:should|must|gotta)",
+      "(?:i|we)\\s+(?:should|must|gotta)(?:\\s+really)?",
       "(?:really\\s+)?(?:need|have|want)\\s+to",
       "gotta",
       "(?:should|must)(?!\\s+(?:i|we|you|he|she|they|it)\\b)",

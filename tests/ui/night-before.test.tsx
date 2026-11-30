@@ -12,10 +12,19 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
 
 import { NightBeforeSheet } from "@/components/daily-tasks/night-before-sheet";
 import { NightMorningCard } from "@/components/daily-tasks/night-morning-card";
+import { sanitizeProps, track } from "@/lib/daily-tasks/analytics";
 import { requestBrainDump } from "@/lib/daily-tasks/ai-helpers";
+import { MomentumAiError } from "@/lib/daily-tasks/ai-status";
 import { getMomentumAiProxyUrl } from "@/lib/daily-tasks/momentum-ai";
 import { claimFreeAiDump, FREE_AI_DUMPS, freeAiDumpsLeft } from "@/lib/daily-tasks/free-uses";
-import { isFromLastNight, morningList, NIGHT_AI_MAX_ROWS, NIGHT_TEXT_SAVE_MS } from "@/lib/daily-tasks/night-before";
+import {
+  isFromLastNight,
+  morningList,
+  NIGHT_AI_MAX_ROWS,
+  NIGHT_SLOW_MS,
+  NIGHT_TEXT_SAVE_MS,
+  NIGHT_WAY_OUT_MS,
+} from "@/lib/daily-tasks/night-before";
 import { syncTodayHistory } from "@/lib/daily-tasks/rollover";
 import { DailyTasksProvider, reducer, useDailyTasks } from "@/lib/daily-tasks/store";
 import { buildInitialState } from "@/lib/daily-tasks/storage";
@@ -52,6 +61,10 @@ jest.mock("@/lib/daily-tasks/plus-context", () => ({
 jest.mock("@/lib/daily-tasks/momentum-ai", () => ({
   ...jest.requireActual("@/lib/daily-tasks/momentum-ai"),
   getMomentumAiProxyUrl: jest.fn(() => null),
+}));
+jest.mock("@/lib/daily-tasks/analytics", () => ({
+  ...jest.requireActual("@/lib/daily-tasks/analytics"),
+  track: jest.fn(),
 }));
 jest.mock("@/lib/daily-tasks/ai-helpers", () => ({
   ...jest.requireActual("@/lib/daily-tasks/ai-helpers"),
@@ -366,6 +379,163 @@ describe("the sheet", () => {
       (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
       (requestBrainDump as jest.Mock).mockReset();
     }
+  });
+
+  // 1.7.1: a dump the AI couldn't sort part of keeps every line, and says so.
+  it("a long dump the AI sorts only part of keeps every line, puts that part last, and offers Try again", async () => {
+    (getMomentumAiProxyUrl as jest.Mock).mockReturnValue("https://proxy.test/api/momentum/plan");
+    let down = true;
+    (requestBrainDump as jest.Mock).mockImplementation(async ({ text }: { text: string }) => {
+      if (down && text.includes("Thing 1.")) throw new MomentumAiError("unavailable", "down", 500);
+      const mine = text.split("\n").map((line) => line.replace(/\.$/, ""));
+      return { picks: [mine[0]], parked: mine.slice(1), source: "ai" };
+    });
+    try {
+      await openSheet();
+      const dump = Array.from({ length: 20 }, (_, i) => `Thing ${i + 1}.`).join(" ");
+      await makeList(dump);
+      // Partly sorted: only the partial line (no free-sort count or Plus link under a failure).
+      expect(
+        screen.getByText("Couldn't tidy all of it, so the last few lines are in your own words. Everything you wrote is saved."),
+      ).toBeTruthy();
+      expect(screen.queryByTestId("night-before-see-plus")).toBeNull();
+      expect(held()?.items.map((item) => item.text)).toEqual([
+        ...Array.from({ length: 10 }, (_, i) => `Thing ${i + 11}`),
+        ...Array.from({ length: 10 }, (_, i) => `Thing ${i + 1}`),
+      ]);
+      expect(held()?.source).toBe("ai");
+      // Partly sorted by the AI: the free sort counts.
+      expect(await freeAiDumpsLeft()).toBe(FREE_AI_DUMPS - 1);
+      // The cause is tracked and survives the analytics allowlist.
+      const sorted = (track as jest.Mock).mock.calls.filter(([, props]) => props?.action === "sorted").at(-1)![1];
+      expect(sorted.reason).toBe("unavailable_500");
+      expect(sanitizeProps(sorted).reason).toBe("unavailable_500");
+      // Try again sorts the same words again (no "already sorted" shortcut).
+      down = false;
+      await fireEvent.press(screen.getByTestId("night-before-try-again"));
+      await waitFor(() => expect(screen.queryByTestId("night-before-try-again")).toBeNull());
+      expect(held()?.items.map((item) => item.text)).toEqual(Array.from({ length: 20 }, (_, i) => `Thing ${i + 1}`));
+      // The clean retry finished the same free sort: no second one spent, and now the count shows.
+      expect(await freeAiDumpsLeft()).toBe(FREE_AI_DUMPS - 1);
+      expect(screen.getByTestId("night-before-notice")).toBeTruthy();
+    } finally {
+      (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
+      (requestBrainDump as jest.Mock).mockReset();
+    }
+  });
+
+  it("Try again after a partial last free sort spends no second sort, and a retry that does no better keeps the list", async () => {
+    (getMomentumAiProxyUrl as jest.Mock).mockReturnValue("https://proxy.test/api/momentum/plan");
+    (requestBrainDump as jest.Mock).mockImplementation(async ({ text }: { text: string }) => {
+      if (text.includes("Thing 1.")) throw new MomentumAiError("unavailable", "down", 500);
+      const mine = text.split("\n").map((line) => line.replace(/\.$/, ""));
+      return { picks: [mine[0]], parked: mine.slice(1), source: "ai" };
+    });
+    try {
+      await openSheet();
+      await claimFreeAiDump();
+      await claimFreeAiDump();
+      await makeList(Array.from({ length: 20 }, (_, i) => `Thing ${i + 1}.`).join(" "));
+      expect(await freeAiDumpsLeft()).toBe(0);
+      const before = held()?.items.map((item) => item.text);
+      // Everything down now: the retry does no better.
+      (requestBrainDump as jest.Mock).mockRejectedValue(new MomentumAiError("unavailable", "down", 500));
+      await fireEvent.press(screen.getByTestId("night-before-try-again"));
+      await waitFor(() =>
+        expect(screen.getByText("Still couldn't tidy the last few lines. Your list is as it was.")).toBeTruthy(),
+      );
+      // It was asked (on the free sort already taken), and the AI-sorted list stays.
+      expect((requestBrainDump as jest.Mock).mock.calls.length).toBeGreaterThan(3);
+      expect(held()?.items.map((item) => item.text)).toEqual(before);
+      expect(held()?.source).toBe("ai");
+      expect(await freeAiDumpsLeft()).toBe(0);
+    } finally {
+      (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
+      (requestBrainDump as jest.Mock).mockReset();
+    }
+  });
+
+  it("when the AI can't be reached, a dictated paragraph still becomes rows and the free sort is given back", async () => {
+    (getMomentumAiProxyUrl as jest.Mock).mockReturnValue("https://proxy.test/api/momentum/plan");
+    (requestBrainDump as jest.Mock).mockRejectedValue(new MomentumAiError("timeout", "slow"));
+    try {
+      await openSheet();
+      await makeList("Tomorrow I need to call the dentist. Pick up the dry cleaning. Email Sarah about the offsite.");
+      expect(screen.getByText("Couldn't reach smart sorting, so this is a simple split. Your words are all here.")).toBeTruthy();
+      expect(screen.getByTestId("night-before-try-again")).toBeTruthy();
+      expect(held()?.items.map((item) => item.text)).toEqual([
+        "Call the dentist",
+        "Pick up the dry cleaning",
+        "Email Sarah about the offsite",
+      ]);
+      expect(await freeAiDumpsLeft()).toBe(FREE_AI_DUMPS);
+    } finally {
+      (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
+      (requestBrainDump as jest.Mock).mockReset();
+    }
+  });
+
+  it("a slow sort says it's still working, then offers the simple split, which gives the free sort back", async () => {
+    (getMomentumAiProxyUrl as jest.Mock).mockReturnValue("https://proxy.test/api/momentum/plan");
+    (requestBrainDump as jest.Mock).mockImplementation(() => new Promise(() => {}));
+    try {
+      await openSheet();
+      jest.useFakeTimers();
+      await fireEvent.changeText(screen.getByTestId("night-before-input"), "Call the dentist. Buy milk.");
+      await fireEvent.press(screen.getByTestId("night-before-sort"));
+      await waitFor(() => expect(screen.getByTestId("night-before-sorting")).toBeTruthy());
+      expect(screen.queryByTestId("night-before-simple-instead")).toBeNull();
+      await act(async () => {
+        jest.advanceTimersByTime(NIGHT_SLOW_MS);
+      });
+      expect(screen.getByText("Still working. Your words are saved.")).toBeTruthy();
+      expect(screen.queryByTestId("night-before-simple-instead")).toBeNull();
+      await act(async () => {
+        jest.advanceTimersByTime(NIGHT_WAY_OUT_MS - NIGHT_SLOW_MS);
+      });
+      await fireEvent.press(screen.getByTestId("night-before-simple-instead"));
+      expect(screen.getByTestId("night-before-review-title")).toBeTruthy();
+      expect(screen.getByText("Here's a simple split. Your words are all here.")).toBeTruthy();
+      expect(held()?.items.map((item) => item.text)).toEqual(["Call the dentist", "Buy milk"]);
+      jest.useRealTimers();
+      await waitFor(async () => expect(await freeAiDumpsLeft()).toBe(FREE_AI_DUMPS));
+      const sorted = (track as jest.Mock).mock.calls.filter(([, props]) => props?.action === "sorted").at(-1)![1];
+      expect(sorted.reason).toBe("gave_up");
+    } finally {
+      jest.useRealTimers();
+      (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
+      (requestBrainDump as jest.Mock).mockReset();
+    }
+  });
+
+  it("closed and reopened while it sorts: the spinner again, and the list lands on the open sheet", async () => {
+    (getMomentumAiProxyUrl as jest.Mock).mockReturnValue("https://proxy.test/api/momentum/plan");
+    let answer: (value: unknown) => void = () => {};
+    (requestBrainDump as jest.Mock).mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+    try {
+      const view = await openSheet();
+      await fireEvent.changeText(screen.getByTestId("night-before-input"), "Call the dentist. Buy milk.");
+      await fireEvent.press(screen.getByTestId("night-before-sort"));
+      await waitFor(() => expect(requestBrainDump).toHaveBeenCalled());
+      await view.rerender(sheet(false));
+      await view.rerender(sheet(true));
+      expect(screen.getByTestId("night-before-sorting")).toBeTruthy();
+      await act(async () => {
+        answer({ picks: ["Call the dentist"], parked: ["Buy milk"], source: "ai" });
+      });
+      await waitFor(() => expect(screen.getByTestId("night-before-review-title")).toBeTruthy());
+      expect(held()?.items.map((item) => item.text)).toEqual(["Call the dentist", "Buy milk"]);
+    } finally {
+      (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
+      (requestBrainDump as jest.Mock).mockReset();
+    }
+  });
+
+  it("a sort that isn't asked of the AI still says why, for analytics", async () => {
+    await openSheet();
+    await makeList("Call the dentist. Buy milk.");
+    const sorted = (track as jest.Mock).mock.calls.filter(([, props]) => props?.action === "sorted").at(-1)![1];
+    expect(sorted).toMatchObject({ kind: "local", reason: "no_proxy" });
   });
 
   it("writing tonight's list leaves this morning's undecided list alone", async () => {
