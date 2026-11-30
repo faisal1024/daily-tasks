@@ -13,6 +13,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
 import { NightBeforeSheet } from "@/components/daily-tasks/night-before-sheet";
 import { NightMorningCard } from "@/components/daily-tasks/night-morning-card";
 import { requestBrainDump } from "@/lib/daily-tasks/ai-helpers";
+import { MomentumAiError } from "@/lib/daily-tasks/ai-status";
 import { getMomentumAiProxyUrl } from "@/lib/daily-tasks/momentum-ai";
 import { claimFreeAiDump, FREE_AI_DUMPS, freeAiDumpsLeft } from "@/lib/daily-tasks/free-uses";
 import { isFromLastNight, morningList, NIGHT_AI_MAX_ROWS, NIGHT_TEXT_SAVE_MS } from "@/lib/daily-tasks/night-before";
@@ -362,6 +363,48 @@ describe("the sheet", () => {
       ).toBeTruthy();
       await fireEvent.press(screen.getByTestId("night-before-see-plus"));
       expect(onSeePlus).toHaveBeenCalled();
+    } finally {
+      (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
+      (requestBrainDump as jest.Mock).mockReset();
+    }
+  });
+
+  // 1.7.1: a dump the AI couldn't sort part of keeps every line, and says so.
+  it("a long dump the AI sorts only part of keeps every line and says which part is as written", async () => {
+    (getMomentumAiProxyUrl as jest.Mock).mockReturnValue("https://proxy.test/api/momentum/plan");
+    (requestBrainDump as jest.Mock).mockImplementation(async ({ text }: { text: string }) => {
+      if (text.includes("Thing 9")) throw new MomentumAiError("busy", "busy", 503);
+      const mine = text.split("\n").map((line) => line.replace(/\.$/, ""));
+      return { picks: [mine[0]], parked: mine.slice(1), source: "ai" };
+    });
+    try {
+      await openSheet();
+      const dump = Array.from({ length: 12 }, (_, i) => `Thing ${i + 1}.`).join(" ");
+      await makeList(dump);
+      expect(screen.getByText("Part of it couldn't be sorted, so those lines are as you wrote them.")).toBeTruthy();
+      expect(held()?.items).toHaveLength(12);
+      expect(held()?.source).toBe("ai");
+      // Partly sorted by the AI: the free sort counts.
+      expect(await freeAiDumpsLeft()).toBe(FREE_AI_DUMPS - 1);
+    } finally {
+      (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
+      (requestBrainDump as jest.Mock).mockReset();
+    }
+  });
+
+  it("when the AI can't be reached, a dictated paragraph still becomes rows and the free sort is given back", async () => {
+    (getMomentumAiProxyUrl as jest.Mock).mockReturnValue("https://proxy.test/api/momentum/plan");
+    (requestBrainDump as jest.Mock).mockRejectedValue(new MomentumAiError("timeout", "slow"));
+    try {
+      await openSheet();
+      await makeList("Tomorrow I need to call the dentist. Pick up the dry cleaning. Email Sarah about the offsite.");
+      expect(screen.getByText("Couldn't reach smart sorting, so here's a simple split you can adjust.")).toBeTruthy();
+      expect(held()?.items.map((item) => item.text)).toEqual([
+        "Call the dentist",
+        "Pick up the dry cleaning",
+        "Email Sarah about the offsite",
+      ]);
+      expect(await freeAiDumpsLeft()).toBe(FREE_AI_DUMPS);
     } finally {
       (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
       (requestBrainDump as jest.Mock).mockReset();

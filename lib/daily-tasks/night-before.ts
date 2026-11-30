@@ -18,11 +18,12 @@
 import {
   cleanTaskText,
   MAX_BRAIN_DUMP_CHARS,
-  MAX_PARKED,
+  MAX_TASK_TEXT,
   requestBrainDump,
   tidyDumpLine,
   type BrainDumpResult,
 } from "./ai-helpers";
+import { classifyAiFailure, MomentumAiError, type AiFailureKind } from "./ai-status";
 import type { MemoryStatsPayload } from "./coach-memory";
 import { addDays, fromDateKey, toDateKey } from "./date";
 import type { ReminderContext, ReminderPlanItem, ReminderStrategy } from "./reminder-plan";
@@ -44,8 +45,16 @@ import {
 export const NIGHT_BEFORE_HOUR = 18;
 /** Until this hour after midnight it is still "last night": the dump plans the day that has just begun. */
 export const NIGHT_LATE_HOUR = 4;
-/** How long the sort waits for the AI before the simple split is used (as the Sunday reset's). */
-export const NIGHT_SORT_TIMEOUT_MS = 12_000;
+/**
+ * How long a sort waits for the AI, its one retry included, before the
+ * simple split is used. The AI usually answers in 2–4 seconds; this is room
+ * for a slow phone connection at night (1.7.1: was 12 seconds).
+ */
+export const NIGHT_SORT_TIMEOUT_MS = 30_000;
+/** A retry is only tried with at least this long left. */
+const NIGHT_RETRY_MIN_MS = 4_000;
+/** The pause before the retry. */
+const NIGHT_RETRY_DELAY_MS = 400;
 /** The reminder's default time: 8:30 PM. */
 export const NIGHT_REMINDER_DEFAULT_MINUTES = 20 * 60 + 30;
 /** The reminder's time stays in the evening window: 6 PM to 3:59 AM. */
@@ -60,8 +69,16 @@ const REMINDER_NIGHTS = 3;
  * character and a separator), so no line typed is ever cut.
  */
 export const MAX_NIGHT_ITEMS = Math.ceil(MAX_BRAIN_DUMP_CHARS / 2);
-/** Rows the AI path can give back (its three picks and the parked ones it keeps). */
-export const NIGHT_AI_MAX_ROWS = MAX_TASKS + MAX_PARKED;
+/**
+ * Lines (sentences) sent to the AI in one request: few enough that every
+ * thing in them comes back (one answer holds at most 3 picks + 20 more, so a
+ * long dump in one request lost the rest; 1.7.1).
+ */
+export const NIGHT_AI_CHUNK_ROWS = 8;
+/** Requests one sort may make at once (in parallel). */
+export const NIGHT_AI_MAX_CHUNKS = 5;
+/** Lines the AI path takes; a longer dump is split on the device, nothing cut. */
+export const NIGHT_AI_MAX_ROWS = NIGHT_AI_CHUNK_ROWS * NIGHT_AI_MAX_CHUNKS;
 /** Lists held at once: this morning's and tonight's. */
 export const MAX_NIGHT_LISTS = 2;
 /** The typed words are written to the store this long after the last keystroke. */
@@ -103,6 +120,7 @@ export const NIGHT_COPY = {
   nudgeBlocked: "Notifications are off for Three Today. Turn them on in iOS Settings to get the reminder.",
   seePlus: "See Plus",
   aiMissed: "Couldn't reach smart sorting, so here's a simple split you can adjust.",
+  aiPartial: "Part of it couldn't be sorted, so those lines are as you wrote them.",
   empty: "Nothing came out of that. Edit it, or close: it's kept as you wrote it.",
   morningTitle: "Last night's list",
   morningHint: "Add what you want to Today, or save it for later. Anything left is let go at the end of the day.",
@@ -278,28 +296,93 @@ export function textAhead(list: NightList): boolean {
   return list.sortedText !== undefined ? list.text !== list.sortedText : list.items.length === 0;
 }
 
+/** Words a period can follow without ending a sentence ("Dr. Lee", "2 p.m. call"). */
+const ABBREVIATIONS = new Set([
+  "dr", "mr", "mrs", "ms", "st", "jr", "sr", "vs", "etc", "e.g", "i.e", "a.m", "p.m",
+  "no", "approx", "appt", "dept", "mt", "ft", "ave", "inc", "co", "ltd",
+]);
+
 /**
- * The on-device split, as the brain dump's but with room for a long dump
- * (MAX_NIGHT_ITEMS): lines, bullets and semicolons; one line of commas.
+ * A line as its sentences ("Call the dentist. Buy milk." is two). A period
+ * ends one only before a capital, a digit or a quote, and never after an
+ * abbreviation or a single letter; "!" and "?" always do.
  */
-export function nightSplit(text: string): string[] {
-  let parts = text
-    .split(/\r?\n|;|•/)
-    .map(tidyDumpLine)
-    .filter(Boolean);
-  if (parts.length === 1 && parts[0].includes(",")) parts = parts[0].split(",").map(tidyDumpLine).filter(Boolean);
-  return uniq(parts.map((part) => cleanTaskText(part)).filter((part): part is string => part !== null)).slice(
-    0,
-    MAX_NIGHT_ITEMS,
-  );
+export function sentencesOf(line: string): string[] {
+  const out: string[] = [];
+  const end = /[.!?]+["'”’)]?\s+/g;
+  let start = 0;
+  let match: RegExpExecArray | null;
+  while ((match = end.exec(line)) !== null) {
+    const after = match.index + match[0].length;
+    if (/^\.["'”’)]?\s/.test(match[0])) {
+      const word = (/(\S+)$/.exec(line.slice(start, match.index))?.[1] ?? "").replace(/^[("'“‘]+/, "").toLowerCase();
+      if (ABBREVIATIONS.has(word) || /^[a-z]$/i.test(word) || !/[A-Z0-9"“'‘(]/.test(line.charAt(after))) continue;
+    }
+    out.push(line.slice(start, after).trim());
+    start = after;
+  }
+  out.push(line.slice(start).trim());
+  return out.filter(Boolean);
 }
 
 /**
- * The AI path can give back every line of this dump. A longer one is split
- * on the device instead (no AI call, no free sort spent), so nothing is cut.
+ * The dump's lines as written, one per line, bullet, semicolon or sentence:
+ * what the AI is sent, a few at a time, and what the split starts from.
+ */
+export function nightLines(text: string): string[] {
+  return text
+    .split(/\r?\n|;|•/)
+    .flatMap(sentencesOf)
+    .filter((line) => /[\p{L}\p{N}]/u.test(line));
+}
+
+/** "So tomorrow, I need to…": the lead-in a night dump starts with. */
+const NIGHT_LEAD = /^(?:(?:ok(?:ay)?|so|um+|uh+|and|also|then|oh)[,\s]+)*(?:for\s+)?tomorrow[,\s]+/i;
+
+/**
+ * The on-device split, as the brain dump's but with room for a long dump
+ * (MAX_NIGHT_ITEMS): lines, bullets, semicolons and sentences; one line of
+ * commas, or a sentence too long for one row, at its commas. Nothing typed
+ * is cut off at a row's length when it can be split instead.
+ */
+export function nightSplit(text: string): string[] {
+  const lines = nightLines(text);
+  const parts = lines.flatMap((line) =>
+    (lines.length === 1 || Array.from(line).length > MAX_TASK_TEXT) && line.includes(",") ? line.split(",") : [line],
+  );
+  return uniq(
+    parts
+      .map((part) => tidyDumpLine(part.trim().replace(NIGHT_LEAD, "")))
+      .filter(Boolean)
+      .map((part) => cleanTaskText(part))
+      .filter((part): part is string => part !== null),
+  ).slice(0, MAX_NIGHT_ITEMS);
+}
+
+/**
+ * The AI path can take this dump (at most NIGHT_AI_MAX_CHUNKS requests of
+ * NIGHT_AI_CHUNK_ROWS lines). A longer one is split on the device instead (no
+ * AI call, no free sort spent), so nothing is cut.
  */
 export function aiCanHoldAll(dump: string): boolean {
-  return nightSplit(dump).length <= NIGHT_AI_MAX_ROWS;
+  return nightLines(dump).length <= NIGHT_AI_MAX_ROWS;
+}
+
+/** The dump's lines in groups the AI gives back whole: at most NIGHT_AI_CHUNK_ROWS lines and MAX_BRAIN_DUMP_CHARS each. */
+export function nightChunks(dump: string): string[] {
+  const chunks: string[][] = [];
+  let size = 0;
+  for (const line of nightLines(dump)) {
+    const last = chunks[chunks.length - 1];
+    if (!last || last.length >= NIGHT_AI_CHUNK_ROWS || size + line.length + 1 > MAX_BRAIN_DUMP_CHARS) {
+      chunks.push([line]);
+      size = line.length;
+    } else {
+      last.push(line);
+      size += line.length + 1;
+    }
+  }
+  return chunks.map((lines) => lines.join("\n"));
 }
 
 /** A short stable id for a line (same words, same id), so the screen and the store agree without saving first. */
@@ -396,18 +479,33 @@ export interface NightSort {
   source: "ai" | "local";
   /** Dates the AI read from the dump (1.6 F), keyed like parkTasks looks them up. */
   dates?: Record<string, TaskWhen>;
+  /**
+   * Why the AI wasn't used for all of it ("timeout", "unavailable_502", …),
+   * when it was asked: with source "local" none of it was sorted, with "ai"
+   * only part (those lines are the simple split's). For analytics, never shown.
+   */
+  missed?: string;
 }
 
-function fromResult(result: BrainDumpResult): NightSort {
-  const items = uniq([...result.picks, ...result.parked]);
-  const dates = result.dates && Object.keys(result.dates).length > 0 ? result.dates : null;
-  return { items, source: result.source, ...(dates ? { dates } : {}) };
+/** Failures worth one more try: a blip, not a refusal, a used-up limit or the deadline. */
+const RETRY_KINDS: ReadonlySet<AiFailureKind> = new Set(["network", "unavailable", "busy", "invalid_response"]);
+
+/** A failure as one short id for analytics: the kind, and the HTTP status when there was one. */
+function missedReason(error: unknown): string {
+  const kind = classifyAiFailure(error);
+  return error instanceof MomentumAiError && error.status ? `${kind}_${error.status}` : kind;
 }
+
+type NightAsk = { result: BrainDumpResult } | { missed: string };
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
  * The dump as a list: the brain-dump route with `forDay` (as the Sunday
- * reset's sort), else the on-device split. Never throws: a failed or slow AI
- * call falls back to the split.
+ * reset's sort), a few lines per request so every thing comes back, each
+ * request tried twice on a blip within one deadline; else the on-device
+ * split. Never throws. Lines whose request failed are the split's, so
+ * nothing typed is lost.
  */
 export async function sortNight(
   params: {
@@ -419,28 +517,65 @@ export async function sortNight(
     goalTitle: string | null;
     stats?: MemoryStatsPayload | null;
     useAi: boolean;
+    /** The whole sort's deadline, retries included (default NIGHT_SORT_TIMEOUT_MS). */
     timeoutMs?: number;
   },
   request: typeof requestBrainDump = requestBrainDump,
+  clock: { now: () => number; sleep: (ms: number) => Promise<void> } = { now: Date.now, sleep: pause },
 ): Promise<NightSort> {
   const dump = params.dump.trim();
   if (!dump) return { items: [], source: "local" };
   const local = (): NightSort => ({ items: nightSplit(dump), source: "local" });
   if (!params.useAi || !aiCanHoldAll(dump)) return local();
-  try {
-    const result = await request({
-      text: dump,
-      openSlots: MAX_TASKS,
-      goalTitle: params.goalTitle,
-      stats: params.stats ?? null,
-      ...(params.forDay ? { forDay: params.forDay } : {}),
-      ...(params.today ? { today: params.today } : {}),
-      ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
-    });
-    return result.source === "ai" ? fromResult(result) : local();
-  } catch {
-    return local();
-  }
+  const deadline = clock.now() + (params.timeoutMs ?? NIGHT_SORT_TIMEOUT_MS);
+  const ask = async (text: string): Promise<NightAsk> => {
+    let missed = "timeout";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const left = deadline - clock.now();
+      if (left <= 0 || (attempt > 0 && left < NIGHT_RETRY_MIN_MS)) break;
+      try {
+        const result = await request({
+          text,
+          openSlots: MAX_TASKS,
+          goalTitle: params.goalTitle,
+          stats: params.stats ?? null,
+          ...(params.forDay ? { forDay: params.forDay } : {}),
+          ...(params.today ? { today: params.today } : {}),
+          timeoutMs: left,
+        });
+        return result.source === "ai" ? { result } : { missed: "no_ai" };
+      } catch (error) {
+        missed = missedReason(error);
+        if (!RETRY_KINDS.has(classifyAiFailure(error))) break;
+        if (attempt === 0) await clock.sleep(NIGHT_RETRY_DELAY_MS);
+      }
+    }
+    return { missed };
+  };
+  // A short dump goes as written (as before); a longer one a few lines at a time.
+  const chunks = nightLines(dump).length <= NIGHT_AI_CHUNK_ROWS ? [dump] : nightChunks(dump);
+  const answers = await Promise.all(chunks.map(ask));
+  const picks: string[] = [];
+  const rest: string[] = [];
+  const dates: Record<string, TaskWhen> = {};
+  let missed: string | undefined;
+  answers.forEach((answer, index) => {
+    if ("result" in answer) {
+      picks.push(...answer.result.picks);
+      rest.push(...answer.result.parked);
+      Object.assign(dates, answer.result.dates ?? {});
+    } else {
+      missed ??= answer.missed;
+      rest.push(...nightSplit(chunks[index]));
+    }
+  });
+  if (picks.length === 0) return { ...local(), ...(missed ? { missed } : {}) };
+  return {
+    items: uniq([...picks, ...rest]).slice(0, MAX_NIGHT_ITEMS),
+    source: "ai",
+    ...(Object.keys(dates).length > 0 ? { dates } : {}),
+    ...(missed ? { missed } : {}),
+  };
 }
 
 /** A new, empty list for the night being planned. */

@@ -256,7 +256,9 @@ export function NightBeforeSheet({
         ? FREE_LIMIT_NOTICE
         : useAi && sorted.source !== "ai"
           ? NIGHT_COPY.aiMissed
-          : kind === "free_ai" && freeLeft !== null
+          : sorted.missed
+            ? NIGHT_COPY.aiPartial
+            : kind === "free_ai" && freeLeft !== null
             ? freeAiDumpNotice(freeLeft)
             : null;
       let made: NightList["items"] = [];
@@ -268,7 +270,15 @@ export function NightBeforeSheet({
       // The last free sort offers Plus too, as the used-up notice does.
       setNotice(line ? { text: line, freeLimit: freeLimit || (kind === "free_ai" && freeLeft === 0) } : null);
       setStage("review");
-      track("night_before", { step: "review", action: "sorted", kind, count: made.length, source });
+      // `reason` (1.7.1): why the AI wasn't used for all of it, so a failure shows its cause.
+      track("night_before", {
+        step: "review",
+        action: "sorted",
+        kind,
+        count: made.length,
+        source,
+        ...(sorted.missed ? { reason: sorted.missed } : {}),
+      });
       announcePolitely(line ? `${sortedSpoken(made)} ${line}` : sortedSpoken(made));
     } finally {
       sorting.current = false;

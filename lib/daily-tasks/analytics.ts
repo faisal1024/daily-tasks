@@ -62,7 +62,7 @@ export type AnalyticsEvent =
   // "on" | "off" | "add" | "save" | "let_go"; source "today" | "notification" | "whats_new" |
   // "settings"; kind "ai" | "local" | "free_ai" (sorted), "prompt" | "held" (card),
   // "new" | "held" (write); count = rows, skipped = not ticked first (kept) or let go
-  // (morning). Never the text.
+  // (morning); reason (sorted, 1.7.1) = why the AI wasn't used for all of it. Never the text.
   | "night_before"
   | "agenda_toggled"
   | "goal_set"
@@ -122,6 +122,8 @@ const ALLOWED_PROPS = [
   "level",
   // What's new: which announcement (an id like "1.4-nag"), never its words.
   "id",
+  // 1.7.1: why an AI call wasn't used (an id like "timeout" or "unavailable_502").
+  "reason",
 ] as const;
 type AllowedProp = (typeof ALLOWED_PROPS)[number];
 
