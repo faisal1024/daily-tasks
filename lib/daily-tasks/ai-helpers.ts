@@ -57,7 +57,7 @@ function itemDates(lists: unknown[][], kept: string[], today: string): Record<st
 const LIST_MARKER = /^\s*(?:[-*•·]\s*|\d+[.)](?:\s+|$)|\[\s?[xX]?\s?\]\s*)/;
 
 /** Strip leading list markers, repeatedly for stacked ones like "- [ ] call mum". */
-function stripListMarkers(value: string): string {
+export function stripListMarkers(value: string): string {
   let text = value;
   for (let i = 0; i < 3 && LIST_MARKER.test(text); i++) text = text.replace(LIST_MARKER, "");
   return text;

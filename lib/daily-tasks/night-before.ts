@@ -20,6 +20,7 @@ import {
   MAX_BRAIN_DUMP_CHARS,
   MAX_TASK_TEXT,
   requestBrainDump,
+  stripListMarkers,
   tidyDumpLine,
   type BrainDumpResult,
 } from "./ai-helpers";
@@ -51,6 +52,10 @@ export const NIGHT_LATE_HOUR = 4;
  * for a slow phone connection at night (1.7.1: was 12 seconds).
  */
 export const NIGHT_SORT_TIMEOUT_MS = 30_000;
+/** A sort this slow says it's still working (and that the words are saved). */
+export const NIGHT_SLOW_MS = 5_000;
+/** A sort this slow offers "Use a simple split instead". */
+export const NIGHT_WAY_OUT_MS = 10_000;
 /** A retry is only tried with at least this long left. */
 const NIGHT_RETRY_MIN_MS = 4_000;
 /** The pause before the retry. */
@@ -70,13 +75,17 @@ const REMINDER_NIGHTS = 3;
  */
 export const MAX_NIGHT_ITEMS = Math.ceil(MAX_BRAIN_DUMP_CHARS / 2);
 /**
- * Lines (sentences) sent to the AI in one request: few enough that every
+ * Most lines (sentences) sent to the AI in one request: few enough that every
  * thing in them comes back (one answer holds at most 3 picks + 20 more, so a
- * long dump in one request lost the rest; 1.7.1).
+ * long dump in one request lost the rest; 1.7.1). A dump up to this long is
+ * one request; a longer one is split into even parts.
  */
-export const NIGHT_AI_CHUNK_ROWS = 8;
-/** Requests one sort may make at once (in parallel). */
-export const NIGHT_AI_MAX_CHUNKS = 5;
+export const NIGHT_AI_CHUNK_ROWS = 12;
+/**
+ * Requests one sort may make at once (in parallel). Each counts against the
+ * server's daily limits (40 per client, 8 free brain dumps), so it stays small.
+ */
+export const NIGHT_AI_MAX_CHUNKS = 3;
 /** Lines the AI path takes; a longer dump is split on the device, nothing cut. */
 export const NIGHT_AI_MAX_ROWS = NIGHT_AI_CHUNK_ROWS * NIGHT_AI_MAX_CHUNKS;
 /** Lists held at once: this morning's and tonight's. */
@@ -119,8 +128,12 @@ export const NIGHT_COPY = {
   nudgeNo: "No thanks",
   nudgeBlocked: "Notifications are off for Three Today. Turn them on in iOS Settings to get the reminder.",
   seePlus: "See Plus",
-  aiMissed: "Couldn't reach smart sorting, so here's a simple split you can adjust.",
-  aiPartial: "Part of it couldn't be sorted, so those lines are as you wrote them.",
+  aiMissed: "Couldn't reach smart sorting, so this is a simple split. Your words are all here.",
+  aiPartial: "Couldn't tidy all of it, so the last few lines are in your own words. Nothing was left out.",
+  sortingSlow: "Still working. Your words are saved.",
+  simpleInstead: "Use a simple split instead",
+  simpleSplit: "Here's a simple split. Your words are all here.",
+  tryAgain: "Try again",
   empty: "Nothing came out of that. Edit it, or close: it's kept as you wrote it.",
   morningTitle: "Last night's list",
   morningHint: "Add what you want to Today, or save it for later. Anything left is let go at the end of the day.",
@@ -298,25 +311,39 @@ export function textAhead(list: NightList): boolean {
 
 /** Words a period can follow without ending a sentence ("Dr. Lee", "2 p.m. call"). */
 const ABBREVIATIONS = new Set([
-  "dr", "mr", "mrs", "ms", "st", "jr", "sr", "vs", "etc", "e.g", "i.e", "a.m", "p.m",
-  "no", "approx", "appt", "dept", "mt", "ft", "ave", "inc", "co", "ltd",
+  "dr", "mr", "mrs", "ms", "st", "jr", "sr", "vs", "e.g", "i.e", "a.m", "p.m",
+  "approx", "appt", "dept", "mt", "ft", "ave", "inc", "co", "ltd",
 ]);
+
+/** The period after `word` doesn't end a sentence that goes on with `next`. */
+function periodContinues(word: string, next: string): boolean {
+  if (ABBREVIATIONS.has(word) || /^[a-z]$/i.test(word)) return true;
+  // "U.S. Bank": dotted letters.
+  if (/^(?:\p{L}\.)+\p{L}$/u.test(word)) return true;
+  // "No. 5", but "Say no. Then…" ends.
+  return word === "no" && /\d/.test(next);
+}
 
 /**
  * A line as its sentences ("Call the dentist. Buy milk." is two). A period
- * ends one only before a capital, a digit or a quote, and never after an
- * abbreviation or a single letter; "!" and "?" always do.
+ * or an ellipsis ends one only before a capital, a digit or a quote, and a
+ * period never after an abbreviation, a single letter or dotted letters;
+ * "!" and "?" always do.
  */
 export function sentencesOf(line: string): string[] {
   const out: string[] = [];
-  const end = /[.!?]+["'”’)]?\s+/g;
+  const end = /[.!?…]+["'”’)]?\s+/g;
   let start = 0;
   let match: RegExpExecArray | null;
   while ((match = end.exec(line)) !== null) {
     const after = match.index + match[0].length;
-    if (/^\.["'”’)]?\s/.test(match[0])) {
-      const word = (/(\S+)$/.exec(line.slice(start, match.index))?.[1] ?? "").replace(/^[("'“‘]+/, "").toLowerCase();
-      if (ABBREVIATIONS.has(word) || /^[a-z]$/i.test(word) || !/[A-Z0-9"“'‘(]/.test(line.charAt(after))) continue;
+    const next = line.charAt(after);
+    if (!/[!?]/.test(match[0])) {
+      if (!/[\p{Lu}\p{N}"“'‘(]/u.test(next)) continue;
+      if (/^\.["'”’)]?\s/.test(match[0])) {
+        const word = (/(\S+)$/.exec(line.slice(start, match.index))?.[1] ?? "").replace(/^[("'“‘]+/, "").toLowerCase();
+        if (periodContinues(word, next)) continue;
+      }
     }
     out.push(line.slice(start, after).trim());
     start = after;
@@ -326,37 +353,72 @@ export function sentencesOf(line: string): string[] {
 }
 
 /**
- * The dump's lines as written, one per line, bullet, semicolon or sentence:
- * what the AI is sent, a few at a time, and what the split starts from.
+ * The dump's lines as written, one per line, bullet, semicolon or sentence
+ * (a list marker like "1." comes off first): what the AI is sent, a few at a
+ * time, and what the split starts from. A line of only punctuation is no line.
  */
 export function nightLines(text: string): string[] {
   return text
     .split(/\r?\n|;|•/)
+    .map((line) => stripListMarkers(line).trim())
     .flatMap(sentencesOf)
-    .filter((line) => /[\p{L}\p{N}]/u.test(line));
+    .filter((line) => /[^\s\p{P}]/u.test(line));
 }
 
-/** "So tomorrow, I need to…": the lead-in a night dump starts with. */
-const NIGHT_LEAD = /^(?:(?:ok(?:ay)?|so|um+|uh+|and|also|then|oh)[,\s]+)*(?:for\s+)?tomorrow[,\s]+/i;
+/** Spoken filler at the start of a part: "um", "so", "okay", or "like," / "I guess," with a comma. */
+const NIGHT_FILLER =
+  /^(?:(?:um+|uh+|er+|erm|hmm+|so|ok(?:ay)?|oh|and|also|then|plus)(?:\s*,\s*|\s+)|(?:like|well|i guess|i think|you know|anyway)\s*,\s*)+/i;
+/** "um" / "uh" inside a sentence. */
+const MID_FILLER = /,?\s+(?:um+|uh+|er+|erm)\b,?/gi;
+/** "Tomorrow, …" / "Tomorrow I need to …": the lead-in a dump starts with (first part only). */
+const NIGHT_LEAD = /^(?:for\s+)?tomorrow(?:\s*,\s*|\s+(?=(?:i|we)\b))/i;
+/** A part that is only filler ("um", or "I need to" cut off by a comma): no row. */
+const ONLY_FILLER =
+  /^(?:um+|uh+|er+|erm|hmm+|like|and|so|then|also|oh|well|maybe|ok(?:ay)?|i guess|i think|you know|anyway|tomorrow|yeah|(?:(?:i|we)\s+)?(?:really\s+)?(?:need|have|want|should|must|gotta)(?:\s+to)?)$/i;
+/** Where a part too long for one row is split: a period, a spoken "and then", then "and". */
+const RUN_ON_BREAKS = [/\.\s+/, /\s+(?:and then|and also|then|also|plus)\s+/i, /\s+and\s+/i];
+
+/** A part longer than a row, split where it can be, else wrapped at words: never cut off. */
+function fitRow(part: string): string[] {
+  if (Array.from(part).length <= MAX_TASK_TEXT) return [part];
+  for (const brk of RUN_ON_BREAKS) {
+    const pieces = part.split(brk).filter((piece) => piece.trim());
+    if (pieces.length > 1) return pieces.flatMap(fitRow);
+  }
+  const rows: string[] = [];
+  let row = "";
+  for (const word of part.split(/\s+/)) {
+    if (row && Array.from(`${row} ${word}`).length > MAX_TASK_TEXT) {
+      rows.push(row);
+      row = word;
+    } else {
+      row = row ? `${row} ${word}` : word;
+    }
+  }
+  if (row) rows.push(row);
+  return rows;
+}
 
 /**
  * The on-device split, as the brain dump's but with room for a long dump
  * (MAX_NIGHT_ITEMS): lines, bullets, semicolons and sentences; one line of
- * commas, or a sentence too long for one row, at its commas. Nothing typed
- * is cut off at a row's length when it can be split instead.
+ * commas, or a sentence too long for one row, at its commas; spoken filler
+ * dropped. Nothing typed is cut off at a row's length: a part still too long
+ * is split at a period or "and then" / "and", else wrapped at a word.
  */
 export function nightSplit(text: string): string[] {
   const lines = nightLines(text);
   const parts = lines.flatMap((line) =>
     (lines.length === 1 || Array.from(line).length > MAX_TASK_TEXT) && line.includes(",") ? line.split(",") : [line],
   );
-  return uniq(
-    parts
-      .map((part) => tidyDumpLine(part.trim().replace(NIGHT_LEAD, "")))
-      .filter(Boolean)
-      .map((part) => cleanTaskText(part))
-      .filter((part): part is string => part !== null),
-  ).slice(0, MAX_NIGHT_ITEMS);
+  const rows = parts.flatMap((part, index) => {
+    let cleaned = part.replace(MID_FILLER, "").trim().replace(NIGHT_FILLER, "");
+    if (index === 0) cleaned = cleaned.replace(NIGHT_LEAD, "").replace(NIGHT_FILLER, "");
+    const tidy = tidyDumpLine(cleaned);
+    if (!tidy || ONLY_FILLER.test(tidy)) return [];
+    return fitRow(tidy).map((row) => tidyDumpLine(row) || row);
+  });
+  return uniq(rows.map((row) => cleanTaskText(row)).filter((row): row is string => row !== null)).slice(0, MAX_NIGHT_ITEMS);
 }
 
 /**
@@ -368,21 +430,14 @@ export function aiCanHoldAll(dump: string): boolean {
   return nightLines(dump).length <= NIGHT_AI_MAX_ROWS;
 }
 
-/** The dump's lines in groups the AI gives back whole: at most NIGHT_AI_CHUNK_ROWS lines and MAX_BRAIN_DUMP_CHARS each. */
+/** The dump's lines in even parts of at most NIGHT_AI_CHUNK_ROWS lines (no short tail on its own). */
 export function nightChunks(dump: string): string[] {
-  const chunks: string[][] = [];
-  let size = 0;
-  for (const line of nightLines(dump)) {
-    const last = chunks[chunks.length - 1];
-    if (!last || last.length >= NIGHT_AI_CHUNK_ROWS || size + line.length + 1 > MAX_BRAIN_DUMP_CHARS) {
-      chunks.push([line]);
-      size = line.length;
-    } else {
-      last.push(line);
-      size += line.length + 1;
-    }
-  }
-  return chunks.map((lines) => lines.join("\n"));
+  const lines = nightLines(dump);
+  const count = Math.max(1, Math.ceil(lines.length / NIGHT_AI_CHUNK_ROWS));
+  const size = Math.max(1, Math.ceil(lines.length / count));
+  const chunks: string[] = [];
+  for (let i = 0; i < lines.length; i += size) chunks.push(lines.slice(i, i + size).join("\n"));
+  return chunks;
 }
 
 /** A short stable id for a line (same words, same id), so the screen and the store agree without saving first. */
@@ -487,8 +542,16 @@ export interface NightSort {
   missed?: string;
 }
 
-/** Failures worth one more try: a blip, not a refusal, a used-up limit or the deadline. */
-const RETRY_KINDS: ReadonlySet<AiFailureKind> = new Set(["network", "unavailable", "busy", "invalid_response"]);
+/**
+ * A failure worth one more try: a dropped connection or a 5xx, not a refusal
+ * (401/402/429), "busy" (the server's daily cap), a bad answer (502: the same
+ * words would likely get the same answer) or the deadline.
+ */
+export function retriesAfter(error: unknown): boolean {
+  const kind: AiFailureKind = classifyAiFailure(error);
+  if (kind === "network") return true;
+  return kind === "unavailable" && !(error instanceof MomentumAiError && error.status === 502);
+}
 
 /** A failure as one short id for analytics: the kind, and the HTTP status when there was one. */
 function missedReason(error: unknown): string {
@@ -546,32 +609,34 @@ export async function sortNight(
         return result.source === "ai" ? { result } : { missed: "no_ai" };
       } catch (error) {
         missed = missedReason(error);
-        if (!RETRY_KINDS.has(classifyAiFailure(error))) break;
+        if (!retriesAfter(error)) break;
         if (attempt === 0) await clock.sleep(NIGHT_RETRY_DELAY_MS);
       }
     }
     return { missed };
   };
-  // A short dump goes as written (as before); a longer one a few lines at a time.
+  // A short dump goes as written (as before); a longer one in even parts.
   const chunks = nightLines(dump).length <= NIGHT_AI_CHUNK_ROWS ? [dump] : nightChunks(dump);
   const answers = await Promise.all(chunks.map(ask));
-  const picks: string[] = [];
-  const rest: string[] = [];
+  // In the dump's order, each part's picks first; a part the AI couldn't
+  // sort comes last, as the split reads it ("the last few lines").
+  const sortedRows: string[] = [];
+  const unsorted: string[] = [];
   const dates: Record<string, TaskWhen> = {};
   let missed: string | undefined;
   answers.forEach((answer, index) => {
     if ("result" in answer) {
-      picks.push(...answer.result.picks);
-      rest.push(...answer.result.parked);
-      Object.assign(dates, answer.result.dates ?? {});
+      sortedRows.push(...answer.result.picks, ...answer.result.parked);
+      // The first part to date an item wins, as the first row with its words does.
+      for (const [key, when] of Object.entries(answer.result.dates ?? {})) if (!(key in dates)) dates[key] = when;
     } else {
       missed ??= answer.missed;
-      rest.push(...nightSplit(chunks[index]));
+      unsorted.push(...nightSplit(chunks[index]));
     }
   });
-  if (picks.length === 0) return { ...local(), ...(missed ? { missed } : {}) };
+  if (sortedRows.length === 0) return { ...local(), ...(missed ? { missed } : {}) };
   return {
-    items: uniq([...picks, ...rest]).slice(0, MAX_NIGHT_ITEMS),
+    items: uniq([...sortedRows, ...unsorted]).slice(0, MAX_NIGHT_ITEMS),
     source: "ai",
     ...(Object.keys(dates).length > 0 ? { dates } : {}),
     ...(missed ? { missed } : {}),
