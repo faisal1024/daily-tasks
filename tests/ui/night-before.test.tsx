@@ -394,9 +394,9 @@ describe("the sheet", () => {
       await openSheet();
       const dump = Array.from({ length: 20 }, (_, i) => `Thing ${i + 1}.`).join(" ");
       await makeList(dump);
-      // Partly sorted: the partial line, then the free-sort line (no Plus link: free sorts are left).
+      // Partly sorted: only the partial line (no free-sort count or Plus link under a failure).
       expect(
-        screen.getByText(/^Couldn't tidy all of it, so the last few lines are in your own words\. Nothing was left out\. /),
+        screen.getByText("Couldn't tidy all of it, so the last few lines are in your own words. Your words are all saved."),
       ).toBeTruthy();
       expect(screen.queryByTestId("night-before-see-plus")).toBeNull();
       expect(held()?.items.map((item) => item.text)).toEqual([
@@ -415,6 +415,40 @@ describe("the sheet", () => {
       await fireEvent.press(screen.getByTestId("night-before-try-again"));
       await waitFor(() => expect(screen.queryByTestId("night-before-try-again")).toBeNull());
       expect(held()?.items.map((item) => item.text)).toEqual(Array.from({ length: 20 }, (_, i) => `Thing ${i + 1}`));
+      // The clean retry finished the same free sort: no second one spent, and now the count shows.
+      expect(await freeAiDumpsLeft()).toBe(FREE_AI_DUMPS - 1);
+      expect(screen.getByTestId("night-before-notice")).toBeTruthy();
+    } finally {
+      (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
+      (requestBrainDump as jest.Mock).mockReset();
+    }
+  });
+
+  it("Try again after a partial last free sort spends no second sort, and a retry that does no better keeps the list", async () => {
+    (getMomentumAiProxyUrl as jest.Mock).mockReturnValue("https://proxy.test/api/momentum/plan");
+    (requestBrainDump as jest.Mock).mockImplementation(async ({ text }: { text: string }) => {
+      if (text.includes("Thing 1.")) throw new MomentumAiError("unavailable", "down", 500);
+      const mine = text.split("\n").map((line) => line.replace(/\.$/, ""));
+      return { picks: [mine[0]], parked: mine.slice(1), source: "ai" };
+    });
+    try {
+      await openSheet();
+      await claimFreeAiDump();
+      await claimFreeAiDump();
+      await makeList(Array.from({ length: 20 }, (_, i) => `Thing ${i + 1}.`).join(" "));
+      expect(await freeAiDumpsLeft()).toBe(0);
+      const before = held()?.items.map((item) => item.text);
+      // Everything down now: the retry does no better.
+      (requestBrainDump as jest.Mock).mockRejectedValue(new MomentumAiError("unavailable", "down", 500));
+      await fireEvent.press(screen.getByTestId("night-before-try-again"));
+      await waitFor(() =>
+        expect(screen.getByText("Still couldn't tidy the last few lines. Your list is as it was.")).toBeTruthy(),
+      );
+      // It was asked (on the free sort already taken), and the AI-sorted list stays.
+      expect((requestBrainDump as jest.Mock).mock.calls.length).toBeGreaterThan(3);
+      expect(held()?.items.map((item) => item.text)).toEqual(before);
+      expect(held()?.source).toBe("ai");
+      expect(await freeAiDumpsLeft()).toBe(0);
     } finally {
       (getMomentumAiProxyUrl as jest.Mock).mockReturnValue(null);
       (requestBrainDump as jest.Mock).mockReset();

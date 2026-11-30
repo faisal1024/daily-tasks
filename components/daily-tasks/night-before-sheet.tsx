@@ -131,6 +131,9 @@ export function NightBeforeSheet({
   const run = useRef(0);
   // The sort in flight, for "Use a simple split instead".
   const pending = useRef<{ dump: string; freeLeft: number | null } | null>(null);
+  // The last sort was a free AI sort that came back partial (the free sorts left then):
+  // "Try again" finishes it without a second free sort.
+  const partialFree = useRef<number | null>(null);
   const record = nightBeforeOf(state);
   const day = target ? dayWord(target, today) : "tomorrow";
   const items = held?.items ?? [];
@@ -218,7 +221,10 @@ export function NightBeforeSheet({
       setSlow(1);
       announceLiveChange(NIGHT_COPY.sortingSlow);
     }, NIGHT_SLOW_MS);
-    const out = setTimeout(() => setSlow(2), NIGHT_WAY_OUT_MS);
+    const out = setTimeout(() => {
+      setSlow(2);
+      announceLiveChange(NIGHT_COPY.wayOut);
+    }, NIGHT_WAY_OUT_MS);
     return () => {
       clearTimeout(still);
       clearTimeout(out);
@@ -236,6 +242,10 @@ export function NightBeforeSheet({
       setStage("review");
       return;
     }
+    // Try again on a list the AI already sorted (part of it): a retry that does no better leaves it as it was.
+    const keepHeld = again && current?.source === "ai" && current.sortedText === dump;
+    // ...and a free user's partial sort is finished on the free sort it already took.
+    const reuseFree = again && !hasPlus && partialFree.current !== null;
     sorting.current = true;
     const mine = ++run.current;
     setNotice(null);
@@ -251,7 +261,7 @@ export function NightBeforeSheet({
       // Plus: always the AI. Free: the shared three free sorts, then the simple split.
       let freeLeft: number | null = null;
       let freeLimit = false;
-      if (!hasPlus && aiReachable) {
+      if (!hasPlus && aiReachable && !reuseFree) {
         freeLeft = await claimFreeAiDump();
         if (freeLeft === null) {
           freeLimit = true;
@@ -259,7 +269,9 @@ export function NightBeforeSheet({
         }
       }
       pending.current = { dump, freeLeft };
-      const useAi = aiReachable && (hasPlus || freeLeft !== null);
+      // The free sorts left to show: the partial sort's when this finishes it.
+      const shownLeft = reuseFree ? partialFree.current : freeLeft;
+      const useAi = aiReachable && (hasPlus || reuseFree || freeLeft !== null);
       // Why the AI wasn't asked at all (1.7.1), so analytics can tell that from a failure.
       const notAsked = useAi ? undefined : !proxy ? "no_proxy" : !fits ? "too_long" : "free_limit";
       const memory = buildBasicMemory(state.history, today, state.memoryClearedAt ?? null);
@@ -293,6 +305,24 @@ export function NightBeforeSheet({
       if (freeLeft !== null && sorted.source !== "ai") void refundFreeAiDump();
       if (hasPlus && sorted.source === "ai") void recordPlusUse("brain_dump");
       const kind: SortKind = sorted.source !== "ai" ? "local" : hasPlus ? "ai" : "free_ai";
+      // Try again that did no better: the list the AI already sorted stays.
+      if (keepHeld && sorted.source !== "ai") {
+        track("night_before", {
+          step: "review",
+          action: "sorted",
+          kind,
+          count: heldRef.current?.items.length ?? 0,
+          source,
+          ...(reason ? { reason } : {}),
+          ...(open ? {} : { active: false }),
+        });
+        if (!open) return;
+        setNotice({ text: NIGHT_COPY.retryMissed, freeLimit: false, retry: true });
+        setStage("review");
+        announcePolitely(NIGHT_COPY.retryMissed);
+        return;
+      }
+      partialFree.current = kind === "free_ai" && sorted.missed ? shownLeft : null;
       let made: NightList["items"] = [];
       write((list) => {
         const next = withSortedItems({ ...list, text: dump }, sorted, dump, () => makeId());
@@ -312,16 +342,18 @@ export function NightBeforeSheet({
       // Closed meanwhile: the rows are made for the morning, nothing to show.
       if (!open) return;
       const aiLine = useAi && sorted.source !== "ai" ? NIGHT_COPY.aiMissed : sorted.missed ? NIGHT_COPY.aiPartial : null;
+      // The free sorts left (and Plus) only under a clean sort, never under a failure line.
+      const clean = !sorted.missed;
       const freeLine = freeLimit
         ? FREE_LIMIT_NOTICE
-        : kind === "free_ai" && freeLeft !== null
-          ? freeAiDumpNotice(freeLeft)
+        : kind === "free_ai" && shownLeft !== null && clean
+          ? freeAiDumpNotice(shownLeft)
           : null;
       const line = [aiLine, freeLine].filter(Boolean).join(" ") || null;
       // A refusal or a used-up limit isn't worth "Try again"; a slow or dropped connection is.
       const retry = Boolean(sorted.missed && !/^(?:needs_plus|rate_limited|unauthorized|busy)/.test(sorted.missed));
       // The last free sort offers Plus too, as the used-up notice does.
-      setNotice(line ? { text: line, freeLimit: freeLimit || (kind === "free_ai" && freeLeft === 0), retry } : null);
+      setNotice(line ? { text: line, freeLimit: freeLimit || (kind === "free_ai" && shownLeft === 0 && clean), retry } : null);
       setStage("review");
       announcePolitely(line ? `${sortedSpoken(made)} ${line}` : sortedSpoken(made));
     } finally {
@@ -337,6 +369,15 @@ export function NightBeforeSheet({
     sorting.current = false;
     pending.current = null;
     if (job.freeLeft !== null) void refundFreeAiDump();
+    // Gave up on a Try again: the list the AI already sorted stays.
+    const held = heldRef.current;
+    if (held?.source === "ai" && held.sortedText === job.dump && held.items.length > 0) {
+      setNotice({ text: NIGHT_COPY.retryMissed, freeLimit: false, retry: true });
+      setStage("review");
+      track("night_before", { step: "review", action: "sorted", kind: "local", count: held.items.length, source, reason: "gave_up" });
+      announcePolitely(NIGHT_COPY.retryMissed);
+      return;
+    }
     let made: NightList["items"] = [];
     write((list) => {
       const next = withSortedItems(

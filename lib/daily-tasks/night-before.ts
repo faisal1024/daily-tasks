@@ -129,11 +129,13 @@ export const NIGHT_COPY = {
   nudgeBlocked: "Notifications are off for Three Today. Turn them on in iOS Settings to get the reminder.",
   seePlus: "See Plus",
   aiMissed: "Couldn't reach smart sorting, so this is a simple split. Your words are all here.",
-  aiPartial: "Couldn't tidy all of it, so the last few lines are in your own words. Nothing was left out.",
+  aiPartial: "Couldn't tidy all of it, so the last few lines are in your own words. Your words are all saved.",
   sortingSlow: "Still working. Your words are saved.",
   simpleInstead: "Use a simple split instead",
   simpleSplit: "Here's a simple split. Your words are all here.",
   tryAgain: "Try again",
+  retryMissed: "Still couldn't tidy the last few lines. Your list is as it was.",
+  wayOut: "You can use a simple split instead.",
   empty: "Nothing came out of that. Edit it, or close: it's kept as you wrote it.",
   morningTitle: "Last night's list",
   morningHint: "Add what you want to Today, or save it for later. Anything left is let go at the end of the day.",
@@ -367,23 +369,42 @@ export function nightLines(text: string): string[] {
 
 /** Spoken filler at the start of a part: "um", "so", "okay", or "like," / "I guess," with a comma. */
 const NIGHT_FILLER =
-  /^(?:(?:um+|uh+|er+|erm|hmm+|so|ok(?:ay)?|oh|and|also|then|plus)(?:\s*,\s*|\s+)|(?:like|well|i guess|i think|you know|anyway)\s*,\s*)+/i;
-/** "um" / "uh" inside a sentence. */
-const MID_FILLER = /,?\s+(?:um+|uh+|er+|erm)\b,?/gi;
+  /^(?:(?:um+|uh+|er+|erm|hmm+|so|ok(?:ay)?|oh|and|also|then)(?:\s*,\s*|\s+)|(?:like|well|plus|i guess|i think|you know|anyway)\s*,\s*)+/i;
+/** "um" / "uh" inside a sentence (not "er": "the ER"). */
+const MID_FILLER = /,?\s+(?:um+|uh+)\b,?/gi;
 /** "Tomorrow, …" / "Tomorrow I need to …": the lead-in a dump starts with (first part only). */
 const NIGHT_LEAD = /^(?:for\s+)?tomorrow(?:\s*,\s*|\s+(?=(?:i|we)\b))/i;
 /** A part that is only filler ("um", or "I need to" cut off by a comma): no row. */
 const ONLY_FILLER =
   /^(?:um+|uh+|er+|erm|hmm+|like|and|so|then|also|oh|well|maybe|ok(?:ay)?|i guess|i think|you know|anyway|tomorrow|yeah|(?:(?:i|we)\s+)?(?:really\s+)?(?:need|have|want|should|must|gotta)(?:\s+to)?)$/i;
+/** A part at its periods, in any case ("buy milk. call mom"), but not after "Dr." or "p.m.". */
+function atPeriods(part: string): string[] {
+  const pieces: string[] = [];
+  for (const piece of part.split(/\.\s+/)) {
+    const last = pieces[pieces.length - 1];
+    const word = last === undefined ? "" : (/(\S+)$/.exec(last)?.[1] ?? "").toLowerCase();
+    if (last !== undefined && periodContinues(word, piece.charAt(0))) pieces[pieces.length - 1] = `${last}. ${piece}`;
+    else pieces.push(piece);
+  }
+  return pieces;
+}
 /** Where a part too long for one row is split: a period, a spoken "and then", then "and". */
-const RUN_ON_BREAKS = [/\.\s+/, /\s+(?:and then|and also|then|also|plus)\s+/i, /\s+and\s+/i];
+const RUN_ON_BREAKS: ((part: string) => string[])[] = [
+  atPeriods,
+  (part) => part.split(/\s+(?:and then|and also|then|also|plus)\s+/i),
+  (part) => part.split(/\s+and\s+/i),
+];
+/** A plain "and" splits only between things of three words or more ("salt and pepper" stays). */
+const wordsIn = (text: string) => text.trim().split(/\s+/).length;
 
 /** A part longer than a row, split where it can be, else wrapped at words: never cut off. */
 function fitRow(part: string): string[] {
   if (Array.from(part).length <= MAX_TASK_TEXT) return [part];
-  for (const brk of RUN_ON_BREAKS) {
-    const pieces = part.split(brk).filter((piece) => piece.trim());
-    if (pieces.length > 1) return pieces.flatMap(fitRow);
+  for (const [index, brk] of RUN_ON_BREAKS.entries()) {
+    const pieces = brk(part).filter((piece) => piece.trim());
+    if (pieces.length < 2) continue;
+    if (index === RUN_ON_BREAKS.length - 1 && pieces.some((piece) => wordsIn(piece) < 3)) continue;
+    return pieces.flatMap(fitRow);
   }
   const rows: string[] = [];
   let row = "";

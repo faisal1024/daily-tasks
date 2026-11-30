@@ -333,9 +333,11 @@ describe("sortNight", () => {
       source: "ai" as const,
       dates: { "buy milk": { kind: "on" as const, date: FRI } },
     }));
+    // A fixed clock: the request gets the whole deadline (no millisecond passes between).
     const ai = await sortNight(
       { dump: "dentist, milk", goalTitle: null, useAi: true, forDay: "Friday", today: THU, timeoutMs: 12_000 },
       request,
+      { now: () => 0, sleep: async () => {} },
     );
     expect(ai).toEqual({ items: ["Call the dentist", "Buy milk"], source: "ai", dates: { "buy milk": { kind: "on", date: FRI } } });
     expect(request).toHaveBeenCalledWith(
@@ -548,6 +550,16 @@ describe("1.7.1: sentences, chunks, retry", () => {
       "Tomorrow is trash day",
     ]);
     expect(nightSplit("Call mom and um the vet")).toEqual(["Call mom and the vet"]);
+    // A long part isn't split at "Dr." or between short things joined by "and"; "Plus size" isn't filler.
+    expect(nightSplit("call the office about the bill. ask dr. lee about the blood test results")).toEqual([
+      "Call the office about the bill",
+      "Ask dr. lee about the blood test results",
+    ]);
+    expect(nightSplit("Buy salt and pepper and a new desk lamp for the office before the guests come over on Friday")[0]).toMatch(
+      /^Buy salt and pepper/,
+    );
+    expect(nightSplit("Plus size dress return\nCall mom")).toEqual(["Plus size dress return", "Call mom"]);
+    expect(nightSplit("Take Jo to the ER for the stitches check")).toEqual(["Take Jo to the ER for the stitches check"]);
   });
 
   it("the simple split turns a dictated paragraph into rows, not one cut-off row", () => {

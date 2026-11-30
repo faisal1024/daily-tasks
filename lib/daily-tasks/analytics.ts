@@ -129,6 +129,9 @@ const ALLOWED_PROPS = [
   "reason",
 ] as const;
 type AllowedProp = (typeof ALLOWED_PROPS)[number];
+/** The only `reason` values (1.7.1): an AI failure kind (with its HTTP status) or why the AI wasn't asked. */
+const REASON =
+  /^(?:timeout|rate_limited|busy|unauthorized|network|unavailable|invalid_response|needs_plus|no_ai|no_proxy|too_long|free_limit|gave_up)(?:_\d{3})?$/;
 
 const ID_KEY = "daily-tasks/analytics-id";
 const DEFAULT_HOST = "https://us.i.posthog.com";
@@ -155,7 +158,7 @@ export function sanitizeProps(props: Record<string, unknown> | undefined): Analy
     else if (typeof value === "boolean") out[key] = value;
     else if (typeof value === "string" && /^[a-z0-9_.-]{1,40}$/i.test(value)) {
       // `reason` is a failure id ("timeout", "unavailable_502"), never a word someone typed.
-      if (key === "reason" && !/^[a-z]+(?:_[a-z]+)*(?:_\d{3})?$/.test(value)) continue;
+      if (key === "reason" && !REASON.test(value)) continue;
       out[key] = value;
     }
   }
